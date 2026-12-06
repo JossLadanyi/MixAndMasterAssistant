@@ -302,3 +302,34 @@ Bass s20 rs48 L-26.0 pk-8.0 cr14 a80 W15 c.93 pL1 | sub+3 bass+4 | levels rumble
 |---|---|
 | Track lines | The loudest tracks until they cover 85% of the region: 3 to 10 lines, none under 1%. No `R n also` and `mask` lines |
 | YAML | Only the master lists full plugin settings. Every track lists plugin names only |
+
+## CHANGES block (Send Changes)
+
+After the mix is changed and collected again, **Send Changes** sends a short block into the same chat instead of a new prompt. It compares the data last sent in this chat (Project Info or the previous CHANGES block) with the newest Collect, using the same focus.
+
+```
+CHANGES since the data above, from a new render (old>new; only what moved more than the normal run-to-run variation; ~ = within run-to-run variation: draw no conclusion from it; none = not shown; new / gone = appears / disappears; anything not listed is unchanged; same keys as above)
+SETTINGS (changed in the project)
+Lead Vox fader -4.2>-2.0
+Bass ReaEQ: band_2_gn -3.0>-6.0
+Vocals: ReaComp added at position 3 {ratio: 4.0, threshold: -18.0}
+Bass items: 1 moved or trimmed, 1 fades changed
+MEASURED
+SONG I-12.8>-12.1 M-8.0>-7.6
+Bass s20>24 L-26.0>-24.3 | sub+3>+1
+R2 Verse_1 M-9.5>-8.9~
+ Lead_Vox L-22.8>-21.0
+ Pad dropped from the top lines (now a60)
+ mask Pad gone; 200-500Hz: Lead_Vox 41>30
+Answer only: what each change did (with the numbers), whether it helped, and what to do next; do not repeat earlier advice.
+```
+
+| Part | Contents |
+| --- | --- |
+| `SETTINGS` | Faders, pan, mute, solo, phase, folders, sends and plugin settings as `old>new`; plugins added, removed, bypassed, switched on again or reordered. For edits the data has no values for (automation, items, tempo), only what changed: items as a count per track and kind of edit |
+| `MEASURED` | The measured lines the earlier prompt showed, each with only the fields that moved. A line that appears is written in full after `new:`; one that disappears says `gone` |
+| `~` | The change is within the normal run-to-run variation, so it is not conclusive |
+
+A change is shown from (`~` up to): loudness `L` and `I` 0.3 dB (`~` up to 0.5 dB for tracks and regions); chain gain and the song's `M` and `S` 0.3 dB; a region's `M` and `S` 0.5 dB (1.5 dB); peaks `pk` 1 dB (2 dB); `LRA` 0.5 LU (0.7 LU for the song, 1 LU for a region); bands 1 dB (1 dB), a band bump appearing or disappearing at up to 4 dB gets `~`; track crest 2, chain crest 0.5 dB (1.5 dB in a region); `s` 2 points; `a` and `W` 5; balance 5 (12); `c` 0.1 (0.2). A line whose changes are all `~` is left out; so is a track entering or leaving a region's top lines in 6th place, and a track line appearing or disappearing while its play time is within 2 points of the cutoff. Mask lines name tracks that start or stop competing and share moves of 10 points or more; range edges are ignored. Clipping, `sub!` and any setting change are always shown. The block ends with one line asking the AI to answer only what each change did, whether it helped and what to do next.
+
+Regions are matched by name (two with the same name in order). A region whose start or end moved says so, because its numbers then cover another span.

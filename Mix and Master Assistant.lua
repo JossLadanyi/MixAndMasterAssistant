@@ -4749,7 +4749,7 @@ end
 -- ------------------------------------------------------------------------------
 AI.SNAP_VER = 1 -- task 9a.2: snapshot format version; a file of another version is refused (no converters)
 AI.SNAP_PAT, AI.CHAT_PAT = "^%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%.mas$", "^chat_%d+%-%d+.*%.json$" -- after "<project name>_"
-AI.EVENT_COL = { COLLECT = 0xFFB74DFF, ["PROJECT INFO SENT"] = 0xBA68C8FF, ["TRACK DETAIL SENT"] = 0x4DB6ACFF } -- task 9a.6: badge colours
+AI.EVENT_COL = { COLLECT = 0xFFB74DFF, ["PROJECT INFO SENT"] = 0xBA68C8FF, ["TRACK DETAIL SENT"] = 0x4DB6ACFF, ["CHANGES SENT"] = 0xFF8A65FF } -- task 9a.6: badge colours (9c: CHANGES SENT)
 -- task 9b.1, fast part: track values per aspect (the aspect is the badge word), send values, item and take values, automation item values
 AI.FP_TRACK = { { "fader", "D_VOL" }, { "pan", "D_PAN D_WIDTH D_DUALPANL D_DUALPANR I_PANMODE D_PANLAW" }, { "mute", "B_MUTE" }, { "solo", "I_SOLO" },
     { "phase", "B_PHASE" }, { "routing", "B_MAINSEND C_MAINSEND_OFFS C_MAINSEND_NCH I_NCHAN" }, { "FX bypass", "I_FXEN" }, { "automation mode", "I_AUTOMODE" } }
@@ -5114,14 +5114,16 @@ function AI.snap_trim()
     if not dir then return end
     local keep, kept, n = tonumber(AI.opt_get("keep", "3")) or 3, {}, 0
     local l = AI.snap_files(dir, name, AI.SNAP_PAT)
+    local base = AI.chg_base() -- task 9c: the open chat's "before" stays (not counted)
+    base = base and base.snap
     for i = #l, 1, -1 do
         local f = io.open(dir .. l[i], "rb")
         local b = f and f:read(8)
         if f then f:close() end
         local pinned = b and #b == 8 and b:byte(7) == 1
-        if pinned or n < keep then
+        if pinned or n < keep or l[i] == base then
             kept[l[i]] = true
-            if not pinned then n = n + 1 end
+            if not pinned and l[i] ~= base then n = n + 1 end
         else
             os.remove(dir .. l[i])
         end
@@ -5169,7 +5171,7 @@ function AI.chat_save()
     p[1] = '{"snaps":[' .. table.concat(refs, ",") .. '],"messages":['
     for i, m in ipairs(chat_history) do
         local fl = {}
-        for _, k in ipairs({ "role", "content", "display_content", "event", "snap", "time" }) do
+        for _, k in ipairs({ "role", "content", "display_content", "event", "snap", "time", "base", "focus" }) do -- 9c: base, focus
             if type(m[k]) == "string" then fl[#fl + 1] = '"' .. k .. '":' .. js(m[k]) end
         end
         p[#p + 1] = "{" .. table.concat(fl, ",") .. "}" .. (i < #chat_history and "," or "")
@@ -5629,7 +5631,7 @@ function AI.send(model_choice, think, focus_idx)
     if not text then AI.status = e return end
     chat_history, AI.chat_file = {}, nil -- task 9a.6: a new chat, a new chat file, starting with its badge
     -- task 9a.6: the message itself carries the badge (event) and its snapshot, shown as one entry
-    table.insert(chat_history, { role = "user", content = text, event = "PROJECT INFO SENT", snap = c.file, time = os.date("%Y-%m-%d %H:%M"),
+    table.insert(chat_history, { role = "user", content = text, event = "PROJECT INFO SENT", snap = c.file, time = os.date("%Y-%m-%d %H:%M"), focus = (AI.FOCUS[focus_idx] or AI.FOCUS[1])[1],
         display_content = string.format("Project info sent (collected %s, about %d tokens, focus: %s).\nPrompt file: %s",
         c.when, MA_A.tokens(#text), (AI.FOCUS[focus_idx] or AI.FOCUS[1])[1], e.path or "not saved") })
     AI.chat_save()
@@ -5753,6 +5755,514 @@ function AI.detail_send(model_choice, think, text, info)
     AI.chat_save()
     scroll_to_bottom = true
     return function() AI.ask(model_choice, think) end -- task 9a: a frame later (see AI.send)
+end
+
+-- ------------------------------------------------------------------------------
+-- Task 9c: CHANGES block (before = the data last sent in this chat, after = the newest Collect; same focus)
+-- ------------------------------------------------------------------------------
+AI.CHG_TH = { L = { .3, .5 }, pk = { 1, 2 }, gain = { .3, 0 }, s = { 2, 0 }, rs = { 2, 0 }, a = { 5, 0 }, W = { 5, 0 }, p = { 5, 12 }, c = { .1, .2 },
+    avg = { .5, 0 }, max = { .5, 0 }, off = { .5, 0 }, closed = { 5, 0 } } -- shown from, ~ up to (from the 2026-12-06 no-change run)
+AI.CHG_ITEM = { position = "moved or trimmed", mute = "muted or unmuted", volume = "volume changed", loop = "loop changed", fades = "fades changed",
+    ["active take"] = "take switched", lane = "lane changed", ["take settings"] = "take rate, pitch, volume or pan changed", ["source file"] = "source replaced",
+    ["source section"] = "source section changed", MIDI = "MIDI edited", ["stretch markers"] = "stretch markers changed", ["take automation"] = "take automation changed",
+    ["take FX"] = "take FX changed", moved = "moved from another track", added = "added", removed = "removed" }
+AI.CHG_TRACK = { pan = "width or pan mode changed", routing = "routing changed (main send or channels)", ["FX bypass"] = "whole plugin chain bypass changed",
+    ["automation mode"] = "automation mode changed", sends = "sends changed" }
+
+--- The data last sent in this chat: { snap, text = that full prompt, focus = focus name }; nil when the chat has none
+function AI.chg_base()
+    for i = #chat_history, 1, -1 do
+        local m = chat_history[i]
+        if m.role == "user" and (m.event == "PROJECT INFO SENT" or m.event == "CHANGES SENT") then
+            return { snap = m.snap, text = m.event == "CHANGES SENT" and m.base or m.content, focus = m.focus or (m.display_content or ""):match("focus: (.-)%)") }
+        end
+    end
+end
+
+--- The MEASURED DATA part of a prompt as entries in order (key, label, fields f / field order o, rest = the line after its label, src = the
+-- line, reg = region id "name#k", sub = a line inside a region); returns the list and a key -> entry map
+function AI.chg_parse(text)
+    text = text or ""
+    local blk = text:match("=== MEASURED DATA ===\n(.-)\n\n=== ") or text:match("=== MEASURED DATA ===\n(.*)$") or ""
+    local list, by = {}, {}
+    local function fields(rest)
+        local f, o, pre, seg, txt, w = {}, {}, "", 1, {}, {}
+        for x in rest:gmatch("%S+") do w[#w + 1] = (x:gsub("[;,]$", "")) end
+        local function put(k, raw, sp)
+            local key = pre ~= "" and (pre .. " " .. k) or k
+            if f[key] then key = key .. "#" .. seg end
+            f[key] = { k = k, raw = raw, seg = seg, pre = pre, sp = sp }
+            o[#o + 1] = key
+        end
+        local i = 1
+        while i <= #w do
+            local x = w[i]
+            local k, v = x:match("^(%a+)([+-]?%d*%.?%d+)$")
+            if not k then k = x:match("^(%a+)n/a$"); v = k and "n/a" end
+            if x == "|" then seg, pre = seg + 1, ""
+            elseif x == ">>" then pre = ">>"
+            elseif x == "mid" or x == "side" or x == "tone" then pre = (pre == ">>" and ">> " or "") .. x
+            elseif x == "pC" or x:match("^p[LR]%d+$") then put("p", x:sub(2))
+            elseif x == "sub!" then put("sub!", "", "flag")
+            elseif k then put(k, v)
+            elseif x:match("^%a+$") and w[i + 1] and w[i + 1]:match("^[+-]?%d*%.?%d+%%?$") then put(x, w[i + 1], true); i = i + 1
+            else txt[#txt + 1] = x end
+            i = i + 1
+        end
+        if #txt > 0 then f.text = { k = "text", raw = table.concat(txt, " "), seg = 1, pre = "", sp = "text" }; o[#o + 1] = "text" end
+        return f, o
+    end
+    local sec, reg, rn, rc, last, rk = "top", nil, nil, {}, nil, 0
+    local function add(key, label, rest, e)
+        if by[key] then return end -- the same key twice: the first counts
+        e.key, e.label, e.reg, e.rest = key, label, reg, rest
+        if rest and not (e.also or e.mask) then e.f, e.o = fields(rest) end
+        list[#list + 1], by[key] = e, e
+    end
+    for line in (blk .. "\n"):gmatch("(.-)\n") do
+        local s = line:match("^ (.*)$")
+        if line == "" then
+        elseif line:match("^TRACKS ") then sec, reg = "tracks", nil
+        elseif line:match("^SIDECHAIN ") then sec, reg = "sc", nil
+        elseif line == "REGIONS" then sec, reg = "regions", nil
+        elseif sec == "top" and line:match("^SONG ") then add("SONG", "SONG", line:sub(6), { ctx = "song", src = line })
+        elseif sec == "top" and line:match("^chain in ") then add("chain", "chain in", line:sub(10), { ctx = "song", src = line })
+        elseif sec == "regions" and line:match("^R%d+ %S+ [%d.]+%-[%d.]+ |") then
+            local n, name, tm, rest = line:match("^R(%d+) (%S+) ([%d.]+%-[%d.]+) |%s*(.*)$")
+            rc[name] = (rc[name] or 0) + 1
+            reg, rn, rk = name .. "#" .. rc[name], n, 0
+            add("R|" .. reg, name, rest, { ctx = "region", n = n, tm = tm, head = true, src = line })
+        elseif sec == "regions" and reg and s then
+            if s:match("^chain in ") then add(reg .. "|chain", "chain in", s:sub(10), { ctx = "region", sub = true, src = s })
+            elseif s:match("^R%d+ also ") then
+                local l, o, rest = {}, {}, s:match("^R%d+ also (.*)$")
+                for n, a in rest:gmatch("(%S+) a(%d+)") do l[n] = a; o[#o + 1] = n end
+                add(reg .. "|also", "R" .. rn .. " also", rest, { also = l, ao = o, sub = true, src = s })
+            elseif s:match("^mask ") or s:match("^approx: ") then
+                local mk, ap = s:match("^mask (.-) | approx: (.*)$")
+                if not mk then mk, ap = s:match("^mask (.*)$"), s:match("^approx: (.*)$") end
+                local m, mo = {}, {}
+                for r in ((mk or "") .. ";"):gmatch("%s*(.-);") do
+                    local hz, who = r:match("^(%S+Hz): (.*)$")
+                    if hz then
+                        local t, to = {}, {}
+                        for n, v in (who .. ","):gmatch("%s*(%S+) (%d+),") do t[n] = v; to[#to + 1] = n end
+                        m[hz], mo[#mo + 1] = { t = t, o = to }, hz
+                    end
+                end
+                add(reg .. "|mask", "mask", s:match("^mask (.*)$") or s, { mask = m, mo = mo, ap = ap, sub = true, src = s })
+            elseif s:match("^auto ") then add(reg .. "|auto|" .. tostring(last), s, nil, { text = s, sub = true, src = s })
+            else
+                local name, rest = s:match("^(%S+)%s*(.*)$")
+                local role = rest:match("^%b()")
+                if role then rest = rest:sub(#role + 1):gsub("^%s+", "") end
+                last, rk = name, rk + 1
+                add(reg .. "|T|" .. name, name .. (role and (" " .. role) or ""), rest, { ctx = "track", sub = true, src = s, rank = rk })
+            end
+        elseif sec == "sc" then
+            local ko, k, rest = line:match("^key only (%S+)"), line:match("^(.-): (.*)$")
+            if ko then add("KO|" .. ko, "key only " .. ko, line:match("^key only %S+%s*(.*)$"), { ctx = "track", src = line })
+            elseif k then add("SC|" .. k, k .. ":", rest, { ctx = "sc", src = line })
+            else add("X|" .. line, line, nil, { text = line, src = line }) end
+        elseif sec == "tracks" and s and s:match("^auto ") then add("auto|" .. tostring(last), s, nil, { text = s, src = s })
+        elseif sec == "tracks" then
+            local name, rest = line:match("^(%S+)%s*(.*)$")
+            last = name
+            add("T|" .. name, name, rest, { ctx = "track", src = line })
+        else add("X|" .. line, line, nil, { text = line, src = line }) end
+    end
+    return list, by
+end
+
+--- The MEASURED lines of the CHANGES block: the old prompt's measured data against the new one's (see AI.CHG_TH and the thresholds below)
+function AI.chg_measured(old_text, new_text)
+    local A, Ab = AI.chg_parse(old_text)
+    local B, Bb = AI.chg_parse(new_text)
+    local BAND = {}
+    for _, k in ipairs(MA_A.KEYS) do BAND[k] = true end
+    local function num(raw) return tonumber((tostring(raw):gsub("%%$", ""))) end
+    local function pan(raw)
+        local d, n = raw:match("^([LR])(%d+)$")
+        return d and (d == "L" and -tonumber(n) or tonumber(n)) or (raw == "C" and 0 or nil)
+    end
+    local function th(fd, ctx) -- shown from, ~ up to (= within the run-to-run variation)
+        local k, pre = fd.k, fd.pre
+        if BAND[k] or pre:find("mid") or pre:find("side") or pre:find("tone") then return 1, 1 end
+        if k == "M" or k == "S" then if ctx == "region" then return .5, 1.5 end return .3, 0 end
+        if k == "LRA" then return .5, ctx == "region" and 1 or .7 end
+        if k == "cr" then if fd.raw:find(".", 1, true) then return .5, ctx == "region" and 1.5 or 0 end return 2, 0 end
+        if k == "I" then return .3, ctx == "region" and .5 or 0 end
+        local t = AI.CHG_TH[k]
+        if t then return t[1], t[2] end
+        return 1e-9, 0
+    end
+    local function diff(ea, eb, ctx)
+        local l, fa, fb, keys, seen = {}, ea.f or {}, eb.f or {}, {}, {}
+        for _, k in ipairs(eb.o or {}) do keys[#keys + 1] = k; seen[k] = true end
+        for _, k in ipairs(ea.o or {}) do if not seen[k] then keys[#keys + 1] = k end end
+        for _, key in ipairs(keys) do
+            local x, y = fa[key], fb[key]
+            local fd, t = y or x, nil
+            local name = fd.k == "p" and "p" or fd.k
+            if x and y and x.raw == y.raw then
+            elseif fd.sp == "flag" then t = fd.k .. (y and " new" or " gone")
+            elseif fd.sp == "text" then t = (x and x.raw or "none") .. ">" .. (y and y.raw or "none")
+            elseif not (x and y) then
+                t = name .. ((fd.sp or not x) and " " or "") .. (x and x.raw or "none") .. ">" .. (y and y.raw or "none")
+                local v = num(fd.raw) -- a band bump at the display limit only crossed it: ~
+                if v and (BAND[fd.k] or fd.pre:find("tone")) and math.abs(v) <= (fd.raw:find(".", 1, true) and 2 or 4) then t = t .. "~" end
+            else
+                local va, vb
+                if fd.k == "p" then va, vb = pan(x.raw), pan(y.raw) else va, vb = num(x.raw), num(y.raw) end
+                if not (va and vb) then t = name .. (fd.sp and " " or "") .. x.raw .. ">" .. y.raw
+                else
+                    local d, show, tl = math.abs(vb - va), th(fd, ctx)
+                    if d >= show - 1e-9 then
+                        t = fd.k == "p" and ("p" .. x.raw .. ">p" .. y.raw) or (name .. (fd.sp and " " or "") .. x.raw .. ">" .. y.raw)
+                        if d <= tl + 1e-9 then t = t .. "~" end
+                    end
+                end
+            end
+            if t then l[#l + 1] = { seg = fd.seg, pre = fd.pre, t = t } end
+        end
+        return l
+    end
+    local function join(label, l)
+        local s, seg, pre = label, nil, ""
+        for _, x in ipairs(l) do
+            if (seg and x.seg ~= seg) or (not seg and x.seg > 1) then s, pre = s .. " |", "" end
+            if x.pre ~= pre and x.pre ~= "" then s = s .. " " .. x.pre end
+            pre, seg = x.pre, x.seg
+            s = s .. " " .. x.t
+        end
+        return s
+    end
+    local function real(l) -- a line is shown only with at least one change outside the variation
+        for _, x in ipairs(l) do if x.t:sub(-1) ~= "~" then return true end end
+        return false
+    end
+    local function edge(e) -- a track line appearing or disappearing only because its play time crossed the cutoff
+        local a = e.f and e.f.a and num(e.f.a.raw)
+        return a and a <= MA_A.ACTIVE_MIN_PCT + 2
+    end
+    local function also_diff(ea, eb, reg) -- tracks moving between the top lines and "also" are told on their track line
+        local l, a, b = {}, ea and ea.also or {}, eb and eb.also or {}
+        for _, n in ipairs(eb and eb.ao or {}) do
+            if a[n] then
+                if math.abs(tonumber(b[n]) - tonumber(a[n])) >= AI.CHG_TH.a[1] then l[#l + 1] = n .. " a" .. a[n] .. ">" .. b[n] end
+            elseif not Ab[reg .. "|T|" .. n] then l[#l + 1] = n .. " new a" .. b[n] end
+        end
+        for _, n in ipairs(ea and ea.ao or {}) do
+            if not b[n] and not Bb[reg .. "|T|" .. n] then l[#l + 1] = n .. " gone" end
+        end
+        return #l > 0 and (((eb or ea).label) .. " " .. table.concat(l, ", ")) or nil
+    end
+    local function mask_diff(ea, eb) -- tracks that start / stop competing, and share moves of 10+ in the same range (range edges are ignored)
+        local l, a, b = {}, ea and ea.mask or {}, eb and eb.mask or {}
+        local function who(m, mo)
+            local s, o = {}, {}
+            for _, hz in ipairs(mo or {}) do
+                for _, n in ipairs(m[hz].o) do
+                    if not s[n] then s[n], o[#o + 1] = {}, n end
+                    table.insert(s[n], hz)
+                end
+            end
+            return s, o
+        end
+        local sa, na = who(a, ea and ea.mo)
+        local sb, nb = who(b, eb and eb.mo)
+        for _, n in ipairs(nb) do if not sa[n] then l[#l + 1] = n .. " new (" .. table.concat(sb[n], ", ") .. ")" end end
+        for _, n in ipairs(na) do if not sb[n] then l[#l + 1] = n .. " gone" end end
+        for _, hz in ipairs(eb and eb.mo or {}) do
+            local x, y, p = a[hz], b[hz], {}
+            for _, n in ipairs(x and y.o or {}) do
+                if x.t[n] and math.abs(tonumber(y.t[n]) - tonumber(x.t[n])) >= 10 then p[#p + 1] = n .. " " .. x.t[n] .. ">" .. y.t[n] end
+            end
+            if #p > 0 then l[#l + 1] = hz .. ": " .. table.concat(p, ", ") end
+        end
+        local ap0, ap1 = ea and ea.ap, eb and eb.ap
+        if ap0 ~= ap1 then l[#l + 1] = "approx: " .. (ap0 or "none") .. ">" .. (ap1 or "none") end
+        return #l > 0 and ("mask " .. table.concat(l, "; ")) or nil
+    end
+    local function sub_line(ea, eb, reg) -- one line inside a region (eb nil = gone)
+        local e = eb or ea
+        if e.also then return also_diff(ea, eb, reg) end
+        if e.mask then return mask_diff(ea, eb) end
+        if e.text then
+            if ea and eb and ea.text == eb.text then return nil end
+            return e.text .. (not eb and " (gone)" or (not ea and " (new)" or " (changed)"))
+        end
+        if not eb then
+            local n = ea.key:match("|T|(.+)$")
+            local now = n and Bb[reg .. "|also"] and Bb[reg .. "|also"].also[n]
+            if n and ea.rank == MA_A.TOP_N then return nil end -- a 6th place swap: within the variation, left out
+            return n and (ea.label .. " dropped from the top lines" .. (now and (" (now a" .. now .. ")") or "")) or (ea.label .. " gone")
+        end
+        if not ea then return eb.rank ~= MA_A.TOP_N and (eb.label .. " new: " .. (eb.rest or "")) or nil end
+        local l = diff(ea, eb, eb.ctx)
+        return real(l) and join(eb.label, l) or nil
+    end
+    local out, cur, gone_top = {}, nil, false
+    local function flush()
+        if not cur then return end
+        if cur.ea then
+            for _, ea in ipairs(A) do
+                if ea.sub and ea.reg == cur.ea.reg and not Bb[ea.key] then
+                    local s = sub_line(ea, nil, cur.ea.reg)
+                    if s then cur.sub[#cur.sub + 1] = s end
+                end
+            end
+        end
+        if cur.head or #cur.sub > 0 then
+            out[#out + 1] = cur.head or cur.label
+            for _, s in ipairs(cur.sub) do out[#out + 1] = " " .. s end
+        end
+        cur = nil
+    end
+    local function top_gone()
+        if gone_top then return end
+        gone_top = true
+        for _, ea in ipairs(A) do
+            if not ea.sub and not ea.head and not Bb[ea.key] and not edge(ea) then out[#out + 1] = ea.text and (ea.text .. " (gone)") or (ea.label .. " gone") end
+        end
+    end
+    for _, eb in ipairs(B) do
+        if eb.head then
+            top_gone()
+            flush()
+            local ea = Ab[eb.key]
+            if not ea then
+                cur = { head = string.format("R%s %s new: %s | %s", eb.n, eb.label, eb.tm, eb.rest), sub = {}, new = true }
+            else
+                local l = diff(ea, eb, "region")
+                local lab = "R" .. (ea.n ~= eb.n and (ea.n .. ">" .. eb.n) or eb.n) .. " " .. eb.label
+                if ea.tm ~= eb.tm then lab = lab .. " " .. ea.tm .. ">" .. eb.tm .. " (another span: not a clean comparison)" end
+                cur = { ea = ea, label = lab, sub = {}, head = (real(l) or ea.n ~= eb.n or ea.tm ~= eb.tm) and join(lab, l) or nil }
+            end
+        elseif eb.sub then
+            if cur and cur.new then cur.sub[#cur.sub + 1] = eb.src
+            elseif cur then
+                local s = sub_line(Ab[eb.key], eb, eb.reg)
+                if s then cur.sub[#cur.sub + 1] = s end
+            end
+        else
+            local ea = Ab[eb.key]
+            local s
+            if eb.text then s = not ea and (eb.text .. " (new)") or (ea.text ~= eb.text and (eb.text .. " (changed)")) or nil
+            elseif not ea then s = not edge(eb) and (eb.label .. " new: " .. (eb.rest or "")) or nil
+            else
+                local l = diff(ea, eb, eb.ctx)
+                s = real(l) and join(eb.label, l) or nil
+            end
+            if s then out[#out + 1] = s end
+        end
+    end
+    top_gone()
+    flush()
+    for _, ea in ipairs(A) do
+        if ea.head and not Bb[ea.key] then out[#out + 1] = "R" .. ea.n .. " " .. ea.label .. " gone" end
+    end
+    return out
+end
+
+--- The SETTINGS lines of the CHANGES block: the settings copies S0 (before) and S1 (after), by track GUID; then from the fingerprints
+-- fp0 / fp1 what the settings copy has no values for (automation, items, project tempo and rate, width, routing)
+function AI.chg_settings(S0, S1, fp0, fp1)
+    local out = {}
+    local function tracks(S)
+        local m, o = {}, {}
+        if S.master and S.td[S.master] then m.master, o[1] = S.td[S.master].full, "master" end
+        for _, tr in ipairs(S.list or {}) do
+            local g = S.guid[tr]
+            if g and S.td[tr] and S.td[tr].full then m[g], o[#o + 1] = S.td[tr].full, g end
+        end
+        return m, o
+    end
+    local m0, o0 = tracks(S0)
+    local m1, o1 = tracks(S1)
+    local function flags(t)
+        local s = {}
+        for _, f in ipairs(t.flags or {}) do s[f] = true end
+        return s
+    end
+    local function flat(p, pre, acc) -- grouped settings as one name: band_1: {freq} = band_1_freq
+        acc = acc or {}
+        for k, v in pairs(p or {}) do
+            local key = pre and (pre .. "_" .. tostring(k)) or tostring(k)
+            if type(v) == "table" then flat(v, key, acc) else acc[key] = tostring(v) end
+        end
+        return acc
+    end
+    local function pdiff(nm, A, B)
+        local cnt, ka, matched, order = {}, {}, {}, {}
+        for i, p in ipairs(A) do
+            cnt[p.name] = (cnt[p.name] or 0) + 1
+            ka[p.name .. "#" .. cnt[p.name]] = i
+        end
+        cnt = {}
+        for j, p in ipairs(B) do
+            cnt[p.name] = (cnt[p.name] or 0) + 1
+            local i = ka[p.name .. "#" .. cnt[p.name]]
+            if i then
+                matched[i], order[#order + 1] = true, i
+                local x, l = A[i], {}
+                if (x.bypassed or false) ~= (p.bypassed or false) then
+                    l[1] = p.bypassed and "bypassed" or ("on again" .. (p.params and (" " .. to_inline_yaml(p.params)) or ""))
+                else
+                    if (x.wet or "100%") ~= (p.wet or "100%") then l[#l + 1] = "wet " .. (x.wet or "100%") .. ">" .. (p.wet or "100%") end
+                    local fa, fb, ks = flat(x.params), flat(p.params), {}
+                    for k in pairs(fb) do ks[#ks + 1] = k end
+                    for k in pairs(fa) do if fb[k] == nil then ks[#ks + 1] = k end end
+                    table.sort(ks)
+                    for _, k in ipairs(ks) do
+                        if fa[k] ~= fb[k] then l[#l + 1] = k .. " " .. (fa[k] or "none") .. ">" .. (fb[k] or "none") end
+                    end
+                end
+                if #l > 0 then out[#out + 1] = nm .. " " .. p.name .. ": " .. table.concat(l, ", ") end
+            else
+                out[#out + 1] = nm .. ": " .. p.name .. " added at position " .. j .. (p.bypassed and " (bypassed)" or "") .. (p.params and (" " .. to_inline_yaml(p.params)) or "")
+            end
+        end
+        for i, p in ipairs(A) do if not matched[i] then out[#out + 1] = nm .. ": " .. p.name .. " removed" end end
+        for k = 2, #order do
+            if order[k] < order[k - 1] then
+                local n = {}
+                for _, p in ipairs(B) do n[#n + 1] = p.name end
+                out[#out + 1] = nm .. ": plugin order now " .. table.concat(n, " > ")
+                break
+            end
+        end
+    end
+    local FL = { muted = { "muted", "unmuted" }, soloed = { "soloed", "unsoloed" }, phase_flipped = { "phase flipped", "phase normal" }, folder = { "now a folder", "no longer a folder" } }
+    local said = {}
+    for _, g in ipairs(o1) do
+        local a, b = m0[g], m1[g]
+        local nm, l = b.track or "?", {}
+        if not a then
+            out[#out + 1] = nm .. ": track added" .. (b.vol_db and string.format(", fader %.1f", b.vol_db) or "")
+                .. (type(b.fx) == "table" and (", plugins " .. table.concat((function() local n = {} for _, p in ipairs(b.fx) do n[#n + 1] = p.name end return n end)(), " > "))
+                or (type(b.fx) == "string" and (", plugins " .. b.fx) or ""))
+        else
+            local va, vb = string.format("%.1f", a.vol_db or 0), string.format("%.1f", b.vol_db or 0)
+            if va ~= vb then l[#l + 1] = "fader " .. va .. ">" .. vb end
+            if (a.pan or "Center") ~= (b.pan or "Center") then l[#l + 1] = "pan " .. (a.pan or "Center") .. ">" .. (b.pan or "Center") end
+            local fa, fb = flags(a), flags(b)
+            for _, f in ipairs({ "muted", "soloed", "phase_flipped", "folder" }) do
+                if fa[f] ~= fb[f] then l[#l + 1] = FL[f][fb[f] and 1 or 2] end
+            end
+            if (a.parent or "") ~= (b.parent or "") then l[#l + 1] = "folder " .. (a.parent or "none") .. ">" .. (b.parent or "none") end
+            if #l > 0 then out[#out + 1] = nm .. " " .. table.concat(l, ", ") end
+            said[g] = table.concat(l, " ")
+            if type(a.fx) == "table" and type(b.fx) == "table" then pdiff(nm, a.fx, b.fx)
+            elseif (a.fx == nil) ~= (b.fx == nil) and not (fa.muted or fb.muted) then out[#out + 1] = nm .. ": plugins " .. (b.fx and "added" or "removed") end
+        end
+    end
+    for _, g in ipairs(o0) do if not m1[g] then out[#out + 1] = (m0[g].track or "?") .. ": track removed" end end
+    local function conns(S)
+        local m, o = {}, {}
+        for _, c in ipairs(S.conns or {}) do
+            local k = tostring(c.src) .. " > " .. tostring(c.dst) .. (c.dst_ch and (" ch " .. c.dst_ch) or "") .. (c.purpose and (" " .. c.purpose) or "")
+            if not m[k] then o[#o + 1], m[k] = k, c end
+        end
+        return m, o
+    end
+    local c0 = conns(S0)
+    local c1, co1 = conns(S1)
+    local nsend, ID = #out, { src = true, dst = true, dst_ch = true, purpose = true }
+    for _, k in ipairs(co1) do
+        local a, b = c0[k], c1[k]
+        if not a then out[#out + 1] = "send " .. k .. " added" .. (b.vol_db and string.format(", vol_db %s", tostring(b.vol_db)) or "") .. (b.type and (", " .. b.type) or "")
+        else
+            local l, ks = {}, {}
+            for f in pairs(b) do if not ID[f] then ks[#ks + 1] = f end end
+            for f in pairs(a) do if not ID[f] and b[f] == nil then ks[#ks + 1] = f end end
+            table.sort(ks)
+            for _, f in ipairs(ks) do
+                if tostring(a[f]) ~= tostring(b[f]) then l[#l + 1] = f .. " " .. (a[f] ~= nil and tostring(a[f]) or "none") .. ">" .. (b[f] ~= nil and tostring(b[f]) or "none") end
+            end
+            if #l > 0 then out[#out + 1] = "send " .. k .. ": " .. table.concat(l, ", ") end
+        end
+    end
+    for k in pairs(c0) do if not c1[k] then out[#out + 1] = "send " .. k .. " removed" end end
+    local sends_said = #out > nsend
+    if fp0 and fp1 then
+        local items, io = {}, {}
+        for _, e in ipairs(AI.fp_diff(fp0, fp1)) do
+            local k, asp = e[1], e[3]
+            local x = fp1.o[k] or fp0.o[k]
+            if x.position then -- an item
+                local tn = x.l:match("^(.-) item %d+:") or x.l
+                local w = AI.CHG_ITEM[asp] or (asp .. " changed")
+                local it = items[tn]
+                if not it then it = { o = {}, n = {} }; items[tn], io[#io + 1] = it, tn end
+                if not it.n[w] then it.o[#it.o + 1] = w end
+                it.n[w] = (it.n[w] or 0) + 1
+            elseif k:find("|env|", 1, true) then out[#out + 1] = x.l .. " " .. (asp == "settings" and "changed" or asp)
+            elseif k == "project" then out[#out + 1] = "project " .. asp .. " changed"
+            elseif AI.CHG_TRACK[asp] and m1[k] ~= nil or (k == "master" and AI.CHG_TRACK[asp]) then
+                if not ((asp == "pan" and (said[k] or ""):find("pan", 1, true)) or (asp == "sends" and sends_said)) then out[#out + 1] = x.l .. " " .. AI.CHG_TRACK[asp] end
+            end
+        end
+        for _, tn in ipairs(io) do
+            local it, p = items[tn], {}
+            for _, w in ipairs(it.o) do p[#p + 1] = it.n[w] .. " " .. w end
+            out[#out + 1] = tn .. " items: " .. table.concat(p, ", ")
+        end
+    end
+    return out
+end
+
+--- The CHANGES block for this chat, or nil and a message. info: tokens, focus, new = the new full prompt (the next "before"), from / to snapshots
+function AI.chg_text()
+    local c, b = AI.collected, AI.chg_base()
+    if not (c and b and b.text) then return nil, "Send Project Info first: this chat has no data to compare with." end
+    if b.snap and c.file == b.snap then return nil, "Collect again after changing the mix: the newest Collect is the one this chat already has." end
+    local fi = 1
+    for i, f in ipairs(AI.FOCUS) do if f[1] == b.focus then fi = i end end
+    local new, e = AI.full_prompt(fi)
+    if not new then return nil, e end
+    local meas = AI.chg_measured(b.text, new)
+    local set, dir = nil, AI.snap_dir()
+    if dir and b.snap then
+        local ok, hdr, body = pcall(AI.snap_read, dir .. b.snap)
+        if ok and type(body.S) == "table" then set = AI.chg_settings(body.S, c.snap, hdr.fp, c.fp) end
+    end
+    if #meas == 0 and set and #set == 0 then return nil, "No changes since the data in this chat (no setting changed, no number moved more than the normal run-to-run variation)." end
+    local l = { "CHANGES since the data above, from a new render (old>new; only what moved more than the normal run-to-run variation; ~ = within run-to-run variation: draw no conclusion from it; none = not shown; new / gone = appears / disappears; anything not listed is unchanged; same keys as above)" }
+    if not set then l[#l + 1] = "SETTINGS unknown (the older snapshot file is gone)"
+    elseif #set == 0 then l[#l + 1] = "SETTINGS none changed"
+    else
+        l[#l + 1] = "SETTINGS (changed in the project)"
+        for _, s in ipairs(set) do l[#l + 1] = s end
+    end
+    if #meas == 0 then l[#l + 1] = "MEASURED nothing moved more than the normal variation"
+    else
+        l[#l + 1] = "MEASURED"
+        for _, s in ipairs(meas) do l[#l + 1] = s end
+    end
+    l[#l + 1] = "Answer only: what each change did (with the numbers), whether it helped, and what to do next; do not repeat earlier advice."
+    local text = table.concat(l, "\n")
+    return text, { tokens = MA_A.tokens(#text), focus = AI.FOCUS[fi][1], new = new, from = b.snap or "not saved", to = c.file or "not saved", set = set, nmeas = #meas }
+end
+
+--- Task 9c "Send Changes": the CHANGES block into this chat; its new prompt becomes the chat's "before" for the next one
+function AI.chg_send(model_choice, think, text, info)
+    local path = save_prompt_to_txt(text, "JSFX Changes")
+    local names = {} -- the chat shows a short summary; the AI gets the block, the file keeps it
+    for _, s in ipairs(info.set or {}) do
+        s = s:gsub("%s*{.*$", ""):gsub(" at position %d+", "")
+        local left, right = s:match("^(.-): (.*)$")
+        if left then s = left .. ((#right <= 24 and not right:find(">", 1, true)) and (" " .. right) or "")
+        else s = s:gsub("%s+%S*>%S*", "") end
+        names[#names + 1] = s
+    end
+    table.insert(chat_history, { role = "user", content = text, event = "CHANGES SENT", snap = AI.collected.file, base = info.new, focus = info.focus,
+        time = os.date("%Y-%m-%d %H:%M"), display_content = string.format("Changes sent (snapshot %s > %s, about %d tokens, focus: %s).\nFile: %s\nSettings changed: %s\nMeasured: %d lines changed (full text in the file)",
+        info.from, info.to, info.tokens, info.focus, path or "not saved", not info.set and "unknown" or (#names > 0 and table.concat(names, ", ") or "none"), info.nmeas) })
+    AI.sent = true
+    AI.chat_save()
+    scroll_to_bottom = true
+    return function() AI.ask(model_choice, think) end
 end
 
 local MODEL_ITEMS = "DeepSeek V4 Pro (Flagship Reasoning)\0DeepSeek Flash (Fast / Low-Cost)\0\0"
@@ -5910,6 +6420,26 @@ local function main()
                 reaper.ImGui_SetTooltip(ctx, (AI.sent and "" or "Send Project Info first. ") .. "Sends the selected tracks' full data to this chat. Shift+click: copy it instead.")
             end
             if not (AI.sent or copy_detail) then reaper.ImGui_EndDisabled(ctx) end
+            -- task 9c: Send Changes (Shift+click copies), enabled when this chat has data and a newer Collect exists
+            reaper.ImGui_SameLine(ctx)
+            local cb = AI.chg_base()
+            local cwhy = not (c and cb and cb.text) and "Send Project Info first. " or ((cb.snap and c.file == cb.snap) and "Collect again after changing the mix. " or nil)
+            if cwhy then reaper.ImGui_BeginDisabled(ctx, true) end
+            if reaper.ImGui_Button(ctx, "Send Changes", 0, bh) then
+                local text, info = AI.chg_text()
+                if not text then AI.status = info
+                elseif copy_detail then
+                    reaper.ImGui_SetClipboardText(ctx, text)
+                    AI.status = "Changes copied (file: " .. (save_prompt_to_txt(text, "JSFX Changes") or "not saved") .. ")."
+                elseif reaper.ShowMessageBox(string.format("Send the changes since the data in this chat (focus: %s)?\n\nAbout %d tokens (sending this part costs about $%.3f now; the earlier chat is mostly cached).",
+                    info.focus, info.tokens, AI.cost(get_model_name(model_idx + 1), 0, info.tokens, 0)), "Send Changes", 1) == 1 then
+                    pending, AI.status = AI.chg_send(model_idx + 1, think, text, info), "⏳ Waiting for DeepSeek (with Think on this can take a few minutes)..."
+                end
+            end
+            if reaper.ImGui_IsItemHovered(ctx, reaper.ImGui_HoveredFlags_AllowWhenDisabled()) then
+                reaper.ImGui_SetTooltip(ctx, (cwhy or "") .. "Sends what changed since the data in this chat: settings, and numbers that moved more than the run-to-run variation. Shift+click: copy it instead.")
+            end
+            if cwhy then reaper.ImGui_EndDisabled(ctx) end
             -- Clear Chat right-aligned on the same row
             reaper.ImGui_SameLine(ctx)
             local w2 = reaper.ImGui_CalcTextSize(ctx, "Clear Chat") + 2 * bpad
