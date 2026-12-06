@@ -333,3 +333,15 @@ Answer only: what each change did (with the numbers), whether it helped, and wha
 A change is shown from (`~` up to): loudness `L` and `I` 0.3 dB (`~` up to 0.5 dB for tracks and regions); chain gain and the song's `M` and `S` 0.3 dB; a region's `M` and `S` 0.5 dB (1.5 dB); peaks `pk` 1 dB (2 dB); `LRA` 0.5 LU (0.7 LU for the song, 1 LU for a region); bands 1 dB (1 dB), a band bump appearing or disappearing at up to 4 dB gets `~`; track crest 2, chain crest 0.5 dB (1.5 dB in a region); `s` 2 points; `a` and `W` 5; balance 5 (12); `c` 0.1 (0.2). A line whose changes are all `~` is left out; so is a track entering or leaving a region's top lines in 6th place, and a track line appearing or disappearing while its play time is within 2 points of the cutoff. Mask lines name tracks that start or stop competing and share moves of 10 points or more; range edges are ignored. Clipping, `sub!` and any setting change are always shown. The block ends with one line asking the AI to answer only what each change did, whether it helped and what to do next.
 
 Regions are matched by name (two with the same name in order). A region whose start or end moved says so, because its numbers then cover another span.
+
+## Compare with latest (Snapshots tab)
+
+**Compare with latest** compares an earlier snapshot (for example a pinned mix the user liked, or the first one) with the newest, using the Chat tab's focus and the same rules as above. **Send in new chat** sends one message: the newest snapshot's full prompt, then the block. Only the first and last lines differ from Send Changes:
+
+```
+CHANGES from an earlier version of this mix (measured 2026-12-05 21:03:10 "first mix") to the data above (old>new, old = the earlier version; only what moved more than ...; same keys as above)
+...
+Answer only: what changed between the two versions (with the numbers), whether it helped overall, and what to do next.
+```
+
+The newest prompt then becomes the chat's "before" for Send Changes.

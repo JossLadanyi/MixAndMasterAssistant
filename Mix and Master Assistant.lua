@@ -4732,7 +4732,7 @@ end
 
 --- The text that is sent (and copied): the focus's prompt + the soloed note + the FOCUS line; or nil and a message.
 -- Task 4f.6: saved next to the project as AI_Mix_Prompt_JSFX_<focus>_NN.txt (the same text only once); returns the text and the cache entry.
-function AI.full_prompt(i)
+function AI.full_prompt(i, nosave) -- 9d: nosave = text only (Compare builds the two snapshots' prompts)
     local c = AI.collected
     local fl, err = AI.focus_line(i)
     if not fl then return nil, err end
@@ -4740,7 +4740,7 @@ function AI.full_prompt(i)
     if not e then return nil, perr end
     local note = c.soloed and "\n\nNOTE: only the soloed tracks were playing when this was measured, so the master and region numbers describe them, not the whole mix." or ""
     local text = e.prompt .. note .. fl
-    if e.saved ~= text then e.path, e.saved = save_prompt_to_txt(text, "JSFX " .. (AI.FOCUS[i] or AI.FOCUS[1])[1]), text end
+    if not nosave and e.saved ~= text then e.path, e.saved = save_prompt_to_txt(text, "JSFX " .. (AI.FOCUS[i] or AI.FOCUS[1])[1]), text end
     return text, e
 end
 
@@ -4749,7 +4749,7 @@ end
 -- ------------------------------------------------------------------------------
 AI.SNAP_VER = 1 -- task 9a.2: snapshot format version; a file of another version is refused (no converters)
 AI.SNAP_PAT, AI.CHAT_PAT = "^%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%.mas$", "^chat_%d+%-%d+.*%.json$" -- after "<project name>_"
-AI.EVENT_COL = { COLLECT = 0xFFB74DFF, ["PROJECT INFO SENT"] = 0xBA68C8FF, ["TRACK DETAIL SENT"] = 0x4DB6ACFF, ["CHANGES SENT"] = 0xFF8A65FF } -- task 9a.6: badge colours (9c: CHANGES SENT)
+AI.EVENT_COL = { COLLECT = 0xFFB74DFF, ["PROJECT INFO SENT"] = 0xBA68C8FF, ["TRACK DETAIL SENT"] = 0x4DB6ACFF, ["CHANGES SENT"] = 0xFF8A65FF, ["COMPARE SENT"] = 0xFFD54FFF } -- task 9a.6: badge colours (9c: CHANGES SENT; 9d: COMPARE SENT)
 -- task 9b.1, fast part: track values per aspect (the aspect is the badge word), send values, item and take values, automation item values
 AI.FP_TRACK = { { "fader", "D_VOL" }, { "pan", "D_PAN D_WIDTH D_DUALPANL D_DUALPANR I_PANMODE D_PANLAW" }, { "mute", "B_MUTE" }, { "solo", "I_SOLO" },
     { "phase", "B_PHASE" }, { "routing", "B_MAINSEND C_MAINSEND_OFFS C_MAINSEND_NCH I_NCHAN" }, { "FX bypass", "I_FXEN" }, { "automation mode", "I_AUTOMODE" } }
@@ -5088,7 +5088,8 @@ function AI.snap_save(c)
     if not dir then error("save the project to keep snapshots", 0) end
     reaper.RecursiveCreateDirectory(dir, 0)
     local file = name .. "_" .. os.date("%Y%m%d-%H%M%S") .. ".mas"
-    local hs = AI.pack({ date = c.date, label = "", len = reaper.GetProjectLength(0), srate = c.snap.meta and c.snap.meta.sample_rate, fp = c.fp, fpf = c.fpf })
+    local hs = AI.pack({ date = c.date, label = "", len = reaper.GetProjectLength(0), srate = c.snap.meta and c.snap.meta.sample_rate, fp = c.fp, fpf = c.fpf,
+        lufs = c.D.song and c.D.song.integrated, peak = c.D.m_peak, regs = #(c.D.regions or {}) }) -- 9d: lufs, peak, regs for the Snapshots tab
     local bs, ids, raw = AI.pack({ D = c.D, S = c.snap, when = c.when, soloed = c.soloed })
     local data = "MASN" .. string.pack("<I2BBI4", AI.SNAP_VER, 0, 0, #hs) .. hs .. bs
     local f = io.open(dir .. file, "wb")
@@ -5101,7 +5102,7 @@ function AI.snap_save(c)
         os.remove(dir .. file)
         error(ok and "the check after saving found a difference" or ("the check after saving could not read it: " .. tostring(e)), 0)
     end
-    c.file = file
+    c.file, AI.rows, AI.cmp_r = file, nil, nil -- 9d: the Snapshots tab reads the list again; an old compare result is gone
     local t2 = reaper.time_precise()
     return string.format("SNAPSHOT: %s %.0f KB, raw %d values, packed to %.0f%% of 8 bytes per value, save %.2f s (pack and write %.2f s, check %.2f s), check OK",
         file, #data / 1024, raw, 100 * #data / math.max(1, 8 * raw), t2 - t0, t1 - t0, t2 - t1)
@@ -5211,21 +5212,123 @@ function AI.snap_newest()
     local f = l[#l]
     if not f then return nil end
     local y, mo, d, h, mi, s = f:match("(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)(%d%d)%.mas$")
-    return dir, name, f, string.format("%s-%s-%s %s:%s:%s", y, mo, d, h, mi, s)
+    return dir, name, f, string.format("%s-%s-%s %s:%s:%s", y, mo, d, h, mi, s) .. AI.lab(f) -- 9d: with its label
+end
+
+--- Task 9d: a snapshot's header only (the body is not read): header table, pinned; errors with a plain message
+function AI.snap_head(path)
+    local f = io.open(path, "rb")
+    if not f then error("the file cannot be opened", 0) end
+    local s, h = f:read(12) or "", ""
+    local ok = #s == 12 and s:sub(1, 4) == "MASN"
+    local ver, pin, _, hl = 0, 0, 0, 0
+    if ok then ver, pin, _, hl = string.unpack("<I2BBI4", s, 5) end
+    if ver == AI.SNAP_VER then h = f:read(hl) or "" end
+    f:close()
+    if not ok then error("not a snapshot file", 0) end
+    if ver ~= AI.SNAP_VER then error("another format version", 0) end
+    local uok, hdr, e = pcall(AI.unpack, h, 1, {})
+    if not (uok and type(hdr) == "table" and #h == hl and e == hl + 1) then error("the file is damaged", 0) end
+    return hdr, pin == 1
+end
+
+--- Task 9d: ' "label"' of a snapshot file for the badge, the chat's grey lines and the reload question ("" without one); read once per file
+function AI.lab(file)
+    AI.labels = AI.labels or {}
+    if file and AI.labels[file] == nil then
+        local dir = AI.snap_dir()
+        local ok, hdr = pcall(AI.snap_head, (dir or "") .. file)
+        AI.labels[file] = ok and hdr.label or ""
+    end
+    local l = file and AI.labels[file] or ""
+    return l ~= "" and (' "' .. l .. '"') or ""
+end
+
+--- Task 9d: a snapshot file as the state AI.collected would hold (prompts are rebuilt from it); nil and a message when it cannot be read
+function AI.snap_c(dir, file)
+    local ok, hdr, body = pcall(AI.snap_read, dir .. file)
+    if not ok or type(body.D) ~= "table" or type(body.S) ~= "table" then return nil, ok and "the file is damaged" or tostring(hdr) end
+    return { D = body.D, snap = body.S, cache = {}, when = body.when, soloed = body.soloed, file = file, date = hdr.date, label = hdr.label, fp = hdr.fp, fpf = hdr.fpf }
+end
+
+--- Task 9d: the Snapshots tab's rows, newest first ({ dir, name, [i] = { file, latest, date, label, buf, pin, lufs, peak, regs, err } });
+-- kept in AI.rows until something changes (nil = read again)
+function AI.snap_list()
+    if AI.rows then return AI.rows end
+    local dir, name = AI.snap_dir()
+    local rows = { dir = dir, name = name }
+    AI.labels = AI.labels or {}
+    for i, f in ipairs(dir and AI.snap_files(dir, name, AI.SNAP_PAT) or {}) do
+        local ok, hdr, pin = pcall(AI.snap_head, dir .. f)
+        local y, mo, d, h, mi, s = f:match("(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)(%d%d)%.mas$")
+        local r = { file = f, date = string.format("%s-%s-%s %s:%s:%s", y, mo, d, h, mi, s), label = "", err = not ok and tostring(hdr) or nil, pin = ok and pin }
+        if ok then r.label, r.lufs, r.peak, r.regs, r.date = hdr.label or "", hdr.lufs, hdr.peak, hdr.regs, hdr.date or r.date end -- the same time as the badge
+        r.buf, AI.labels[f] = r.label, r.label
+        table.insert(rows, 1, r)
+    end
+    if rows[1] then rows[1].latest = true end
+    AI.rows = rows
+    return rows
+end
+
+--- Task 9d: pin / unpin in place (the byte at offset 6)
+function AI.snap_pin(path, on)
+    local f = io.open(path, "r+b")
+    if not f then error("the file cannot be opened", 0) end
+    f:seek("set", 6)
+    f:write(string.char(on and 1 or 0))
+    f:close()
+end
+
+--- Task 9d: a new label: the header is written again (the body is copied as it is); a label pins the snapshot
+function AI.snap_relabel(path, label)
+    local hdr, pin = AI.snap_head(path)
+    local f = io.open(path, "rb")
+    local s = f and f:read("a")
+    if f then f:close() end
+    if not s then error("the file cannot be opened", 0) end
+    local hl = select(4, string.unpack("<I2BBI4", s, 5))
+    hdr.label = label
+    local hs = AI.pack(hdr)
+    local tmp = path .. ".tmp"
+    f = io.open(tmp, "wb")
+    if not f then error("the file cannot be written", 0) end
+    f:write("MASN" .. string.pack("<I2BBI4", AI.SNAP_VER, (pin or label ~= "") and 1 or 0, 0, #hs) .. hs .. s:sub(13 + hl))
+    f:close()
+    local ok, h2 = pcall(AI.snap_head, tmp)
+    if not (ok and h2.label == label) then os.remove(tmp) error("the check after writing failed", 0) end
+    os.remove(path)
+    if not os.rename(tmp, path) then error("the new file could not be renamed: " .. tmp, 0) end
+    AI.labels = AI.labels or {}
+    AI.labels[path:match("[^\\/]+$")] = label
+end
+
+--- Task 9d: the chat files that name snapshot file and no other existing snapshot (never the open chat): deleted with it
+function AI.snap_orphans(dir, name, file)
+    local have, out = {}, {}
+    for _, f in ipairs(AI.snap_files(dir, name, AI.SNAP_PAT)) do have[f] = f ~= file end
+    for _, f in ipairs(AI.snap_files(dir, name, AI.CHAT_PAT)) do
+        local any, mine = f == AI.chat_file, false
+        for _, s in ipairs(AI.chat_refs(dir .. f)) do any, mine = any or have[s], mine or s == file end
+        if mine and not any then out[#out + 1] = f end
+    end
+    return out
 end
 
 --- Task 9a.5: loads a snapshot as AI.collected (prompts are rebuilt from it; nothing is sent) and its chat; 9b.3: both fingerprint
 -- parts now, so plugins whose private state differs while their settings match show as "(internal)". A load error leaves the state empty.
 function AI.load(dir, name, file)
-    local ok, hdr, body = pcall(AI.snap_read, dir .. file)
-    if not ok or type(body.D) ~= "table" or type(body.S) ~= "table" then
-        AI.status = "Snapshot " .. file .. " not loaded: " .. (ok and "the file is damaged" or tostring(hdr)) .. "."
+    local c, err = AI.snap_c(dir, file) -- 9d: shared with Compare
+    if not c then
+        AI.status = "Snapshot " .. file .. " not loaded: " .. err .. "."
         return
     end
-    local c = { D = body.D, snap = body.S, cache = {}, when = body.when, soloed = body.soloed, file = file, date = hdr.date, fp = hdr.fp, fpf = hdr.fpf }
+    local l = AI.snap_files(dir, name, AI.SNAP_PAT)
+    c.old = file ~= l[#l] -- 9d: an older snapshot is read-only (no sending)
     AI.collected, AI.sent, chat_history, AI.chat_file = c, false, {}, nil
     local chat = AI.chat_load(dir, name, file)
-    c.note = "Loaded snapshot " .. tostring(hdr.date) .. (chat == false and " (its chat file is damaged, not loaded)" or "") .. "."
+    c.note = "Loaded snapshot " .. tostring(c.date) .. AI.lab(file) .. (c.old and " (older snapshot: read-only; Collect for advice on the current mix)" or "")
+        .. (chat == false and " (its chat file is damaged, not loaded)" or "") .. "."
     if c.fp then
         local t0 = reaper.time_precise()
         local fok, fp = pcall(AI.fp_fast)
@@ -5257,6 +5360,7 @@ function AI.project_check()
     AI.proj, AI.proj_fn = p, fn
     if same then return end
     AI.collected, AI.sent, AI.chat_file, chat_history, AI.diff, AI.status = nil, false, nil, {}, nil, ""
+    AI.rows, AI.cmp_r = nil, nil -- 9d: another project's snapshots
     local mode = AI.opt_get("startup", "ask")
     if mode == "empty" then return end
     local dir, name, file, date = AI.snap_newest()
@@ -5562,7 +5666,7 @@ end
 function AI.badge(ctx)
     local c = AI.collected
     if not c then return end
-    reaper.ImGui_Text(ctx, "Snapshot " .. tostring(c.date or c.when) .. (c.file and "" or " (not saved)") .. ":")
+    reaper.ImGui_Text(ctx, "Snapshot " .. tostring(c.date or c.when) .. AI.lab(c.file) .. (c.file and "" or " (not saved)") .. (c.old and " (older, read-only)" or "") .. ":") -- 9d: label, read-only
     if not AI.diff then return end
     reaper.ImGui_SameLine(ctx)
     local n = #AI.diff
@@ -5773,8 +5877,8 @@ AI.CHG_TRACK = { pan = "width or pan mode changed", routing = "routing changed (
 function AI.chg_base()
     for i = #chat_history, 1, -1 do
         local m = chat_history[i]
-        if m.role == "user" and (m.event == "PROJECT INFO SENT" or m.event == "CHANGES SENT") then
-            return { snap = m.snap, text = m.event == "CHANGES SENT" and m.base or m.content, focus = m.focus or (m.display_content or ""):match("focus: (.-)%)") }
+        if m.role == "user" and (m.event == "PROJECT INFO SENT" or m.event == "CHANGES SENT" or m.event == "COMPARE SENT") then -- 9d: COMPARE SENT
+            return { snap = m.snap, text = m.event ~= "PROJECT INFO SENT" and m.base or m.content, focus = m.focus or (m.display_content or ""):match("focus: (.-)%)") }
         end
     end
 end
@@ -6228,7 +6332,16 @@ function AI.chg_text()
         if ok and type(body.S) == "table" then set = AI.chg_settings(body.S, c.snap, hdr.fp, c.fp) end
     end
     if #meas == 0 and set and #set == 0 then return nil, "No changes since the data in this chat (no setting changed, no number moved more than the normal run-to-run variation)." end
-    local l = { "CHANGES since the data above, from a new render (old>new; only what moved more than the normal run-to-run variation; ~ = within run-to-run variation: draw no conclusion from it; none = not shown; new / gone = appears / disappears; anything not listed is unchanged; same keys as above)" }
+    local text = AI.chg_block(meas, set, "CHANGES since the data above, from a new render (old>new; " .. AI.CHG_RULES,
+        "Answer only: what each change did (with the numbers), whether it helped, and what to do next; do not repeat earlier advice.")
+    return text,{ tokens = MA_A.tokens(#text), focus = AI.FOCUS[fi][1], new = new, from = b.snap or "not saved", to = c.file or "not saved", set = set, nmeas = #meas }
+end
+
+AI.CHG_RULES = "only what moved more than the normal run-to-run variation; ~ = within run-to-run variation: draw no conclusion from it; none = not shown; new / gone = appears / disappears; anything not listed is unchanged; same keys as above)"
+
+--- The CHANGES block (9c; 9d Compare): head line, SETTINGS (set nil = unknown), MEASURED, last line
+function AI.chg_block(meas, set, head, last)
+    local l = { head }
     if not set then l[#l + 1] = "SETTINGS unknown (the older snapshot file is gone)"
     elseif #set == 0 then l[#l + 1] = "SETTINGS none changed"
     else
@@ -6240,22 +6353,27 @@ function AI.chg_text()
         l[#l + 1] = "MEASURED"
         for _, s in ipairs(meas) do l[#l + 1] = s end
     end
-    l[#l + 1] = "Answer only: what each change did (with the numbers), whether it helped, and what to do next; do not repeat earlier advice."
-    local text = table.concat(l, "\n")
-    return text, { tokens = MA_A.tokens(#text), focus = AI.FOCUS[fi][1], new = new, from = b.snap or "not saved", to = c.file or "not saved", set = set, nmeas = #meas }
+    l[#l + 1] = last
+    return table.concat(l, "\n")
 end
 
---- Task 9c "Send Changes": the CHANGES block into this chat; its new prompt becomes the chat's "before" for the next one
-function AI.chg_send(model_choice, think, text, info)
-    local path = save_prompt_to_txt(text, "JSFX Changes")
-    local names = {} -- the chat shows a short summary; the AI gets the block, the file keeps it
-    for _, s in ipairs(info.set or {}) do
+--- The chat's short summary of the SETTINGS lines: names only (the AI gets the block, the file keeps it)
+function AI.chg_names(set)
+    local names = {}
+    for _, s in ipairs(set or {}) do
         s = s:gsub("%s*{.*$", ""):gsub(" at position %d+", "")
         local left, right = s:match("^(.-): (.*)$")
         if left then s = left .. ((#right <= 24 and not right:find(">", 1, true)) and (" " .. right) or "")
         else s = s:gsub("%s+%S*>%S*", "") end
         names[#names + 1] = s
     end
+    return names
+end
+
+--- Task 9c "Send Changes": the CHANGES block into this chat; its new prompt becomes the chat's "before" for the next one
+function AI.chg_send(model_choice, think, text, info)
+    local path = save_prompt_to_txt(text, "JSFX Changes")
+    local names = AI.chg_names(info.set)
     table.insert(chat_history, { role = "user", content = text, event = "CHANGES SENT", snap = AI.collected.file, base = info.new, focus = info.focus,
         time = os.date("%Y-%m-%d %H:%M"), display_content = string.format("Changes sent (snapshot %s > %s, about %d tokens, focus: %s).\nFile: %s\nSettings changed: %s\nMeasured: %d lines changed (full text in the file)",
         info.from, info.to, info.tokens, info.focus, path or "not saved", not info.set and "unknown" or (#names > 0 and table.concat(names, ", ") or "none"), info.nmeas) })
@@ -6265,7 +6383,185 @@ function AI.chg_send(model_choice, think, text, info)
     return function() AI.ask(model_choice, think) end
 end
 
-local MODEL_ITEMS = "DeepSeek V4 Pro (Flagship Reasoning)\0DeepSeek Flash (Fast / Low-Cost)\0\0"
+--- Task 9d "Compare with latest": the CHANGES block from snapshot file to the newest one (focus fi, the 9c rules; both prompts built from
+-- the snapshots, not saved). Returns { text = block (nil when nothing changed), new = the newest's full prompt, file = newest, from, to,
+-- focus, set, nmeas, tokens } or nil and a message.
+function AI.cmp(file, fi)
+    local dir, name = AI.snap_dir()
+    local l = dir and AI.snap_files(dir, name, AI.SNAP_PAT) or {}
+    local latest = l[#l]
+    if not latest or latest == file then return nil, "There is no newer snapshot to compare with." end
+    local c0, e0 = AI.snap_c(dir, file)
+    if not c0 then return nil, "Snapshot " .. file .. ": " .. e0 end
+    local c1, e1 = AI.collected, nil
+    if not (c1 and c1.file == latest) then c1, e1 = AI.snap_c(dir, latest) end
+    if not c1 then return nil, "Snapshot " .. latest .. ": " .. e1 end
+    local function text_of(c)
+        local keep = AI.collected
+        AI.collected = c
+        local ok, t, e = pcall(AI.full_prompt, fi, true)
+        AI.collected = keep
+        if not ok then return nil, tostring(t) end
+        return t, e
+    end
+    local old, oe = text_of(c0)
+    if not old then return nil, oe end
+    local new, ne = text_of(c1)
+    if not new then return nil, ne end
+    local meas, set = AI.chg_measured(old, new), AI.chg_settings(c0.snap, c1.snap, c0.fp, c1.fp)
+    local from = tostring(c0.date) .. ((c0.label or "") ~= "" and (' "' .. c0.label .. '"') or "")
+    local r = { focus = (AI.FOCUS[fi] or AI.FOCUS[1])[1], new = new, file = latest, from = from, to = tostring(c1.date), set = set, nmeas = #meas }
+    if #meas == 0 and #set == 0 then return r end
+    r.text = AI.chg_block(meas, set, "CHANGES from an earlier version of this mix (measured " .. from .. ") to the data above (old>new, old = the earlier version; " .. AI.CHG_RULES,
+        "Answer only: what changed between the two versions (with the numbers), whether it helped overall, and what to do next.")
+    r.tokens = MA_A.tokens(#new + #r.text + 2)
+    return r
+end
+
+--- Task 9d "Send in new chat": the newest snapshot becomes the loaded state (if it is not), then a new chat starts with its full prompt
+-- and the block; that prompt is the chat's "before" for Send Changes
+function AI.cmp_send(model_choice, think, r)
+    local dir, name = AI.snap_dir()
+    if not (AI.collected and AI.collected.file == r.file) then AI.load(dir, name, r.file) end
+    if not (AI.collected and AI.collected.file == r.file) then return nil end
+    local text = r.new .. "\n\n" .. r.text
+    local path = save_prompt_to_txt(text, "JSFX Compare")
+    local names = AI.chg_names(r.set)
+    chat_history, AI.chat_file = {}, nil
+    table.insert(chat_history, { role = "user", content = text, event = "COMPARE SENT", snap = r.file, base = r.new, focus = r.focus, time = os.date("%Y-%m-%d %H:%M"),
+        display_content = string.format("Compare sent: %s > latest %s (about %d tokens, focus: %s).\nFile: %s\nSettings changed: %s\nMeasured: %d lines changed (full text in the file)",
+        r.from, r.to, r.tokens, r.focus, path or "not saved", #names > 0 and table.concat(names, ", ") or "none", r.nmeas) })
+    AI.sent = true
+    AI.chat_save()
+    scroll_to_bottom = true
+    return function() AI.ask(model_choice, think, r.tokens) end
+end
+
+--- Task 9d: the Snapshots tab (pin, label, Load, Compare with latest, Delete; the compare result below). fi = the Chat tab's focus.
+-- Returns an action for the frame delay (Send in new chat) or nil; AI.go_chat = show the Chat tab next.
+function AI.snaps_ui(ctx, fi, model_choice, think)
+    local rows, run = AI.snap_list(), nil
+    reaper.ImGui_Dummy(ctx, 0, 4)
+    if not rows.dir then reaper.ImGui_TextWrapped(ctx, "Save the project to keep snapshots.") return end
+    if #rows == 0 then reaper.ImGui_TextWrapped(ctx, "No snapshots yet: every Collect saves one.") return end
+    local c, base = AI.collected, AI.chg_base()
+    base = base and base.snap
+    local function n1(x) return (type(x) == "number" and x > -200 and x < 200) and string.format("%.1f", x) or "-" end
+    local flags = reaper.ImGui_TableFlags_RowBg() | reaper.ImGui_TableFlags_BordersInnerH() | reaper.ImGui_TableFlags_SizingFixedFit()
+    if reaper.ImGui_BeginTable(ctx, "##snaps", 8, flags) then
+        for i, h in ipairs({ "Pin", "Date", "Label", "LUFS", "Peak", "Regions", "", "" }) do
+            reaper.ImGui_TableSetupColumn(ctx, h, i == 3 and reaper.ImGui_TableColumnFlags_WidthStretch() or 0)
+        end
+        reaper.ImGui_TableHeadersRow(ctx)
+        for i, r in ipairs(rows) do
+            local path = rows.dir .. r.file
+            reaper.ImGui_PushID(ctx, i)
+            reaper.ImGui_TableNextRow(ctx)
+            reaper.ImGui_TableNextColumn(ctx)
+            if r.err then reaper.ImGui_BeginDisabled(ctx, true) end
+            local ch, v = reaper.ImGui_Checkbox(ctx, "##pin", r.pin or false)
+            if ch then
+                local ok, e = pcall(AI.snap_pin, path, v)
+                if ok then r.pin = v else AI.status = "Pin not saved: " .. tostring(e) end
+            end
+            reaper.ImGui_TableNextColumn(ctx)
+            reaper.ImGui_Text(ctx, r.date)
+            reaper.ImGui_TableNextColumn(ctx)
+            reaper.ImGui_SetNextItemWidth(ctx, -1)
+            local _, b = reaper.ImGui_InputText(ctx, "##label", r.buf)
+            r.buf = b
+            if reaper.ImGui_IsItemDeactivatedAfterEdit(ctx) then
+                local lab = b:match("^%s*(.-)%s*$")
+                local ok, e = pcall(AI.snap_relabel, path, lab)
+                if ok then r.label, r.buf, r.pin = lab, lab, r.pin or lab ~= "" else r.buf, AI.status = r.label, "Label not saved: " .. tostring(e) end
+            end
+            if r.err then reaper.ImGui_EndDisabled(ctx) end
+            reaper.ImGui_TableNextColumn(ctx)
+            reaper.ImGui_Text(ctx, n1(r.lufs))
+            reaper.ImGui_TableNextColumn(ctx)
+            reaper.ImGui_Text(ctx, n1(r.peak))
+            reaper.ImGui_TableNextColumn(ctx)
+            reaper.ImGui_Text(ctx, r.regs and tostring(r.regs) or "-")
+            reaper.ImGui_TableNextColumn(ctx)
+            local mk = {}
+            if c and c.file == r.file then mk[#mk + 1] = "loaded" end
+            if base == r.file then mk[#mk + 1] = "chat before" end
+            if r.err then mk[#mk + 1] = r.err end
+            reaper.ImGui_TextColored(ctx, r.err and 0xEF5350FF or 0x9E9E9EFF, table.concat(mk, ", "))
+            reaper.ImGui_TableNextColumn(ctx)
+            if r.err then reaper.ImGui_BeginDisabled(ctx, true) end
+            if reaper.ImGui_SmallButton(ctx, "Load") then
+                AI.load(rows.dir, rows.name, r.file)
+                AI.go_chat = true
+            end
+            reaper.ImGui_SameLine(ctx)
+            if r.latest then reaper.ImGui_BeginDisabled(ctx, true) end
+            if reaper.ImGui_SmallButton(ctx, "Compare with latest") then
+                local res, e = AI.cmp(r.file, fi)
+                AI.cmp_r = res or { err = e }
+            end
+            if r.latest then reaper.ImGui_EndDisabled(ctx) end
+            reaper.ImGui_SameLine(ctx)
+            local keep = r.latest or r.file == base
+            if keep then reaper.ImGui_BeginDisabled(ctx, true) end
+            if reaper.ImGui_SmallButton(ctx, "Delete") then
+                local orph = AI.snap_orphans(rows.dir, rows.name, r.file)
+                if reaper.ShowMessageBox("Delete snapshot " .. r.date .. (r.label ~= "" and (' "' .. r.label .. '"') or "") .. "?"
+                    .. (#orph > 0 and "\n\nIts chat is deleted too (no other snapshot uses it)." or ""), "Delete snapshot", 1) == 1 then
+                    os.remove(path)
+                    for _, f in ipairs(orph) do os.remove(rows.dir .. f) end
+                    AI.rows, AI.cmp_r = nil, nil
+                end
+            end
+            if keep then reaper.ImGui_EndDisabled(ctx) end
+            if reaper.ImGui_IsItemHovered(ctx, reaper.ImGui_HoveredFlags_AllowWhenDisabled()) and keep then
+                reaper.ImGui_SetTooltip(ctx, r.latest and "The latest snapshot cannot be deleted." or "This chat's Send Changes compares with it.")
+            end
+            if r.err then reaper.ImGui_EndDisabled(ctx) end
+            reaper.ImGui_PopID(ctx)
+        end
+        reaper.ImGui_EndTable(ctx)
+    end
+    reaper.ImGui_Dummy(ctx, 0, 8)
+    local res = AI.cmp_r
+    if res then
+        if res.err then
+            reaper.ImGui_TextWrapped(ctx, "Compare: " .. res.err)
+        else
+            reaper.ImGui_TextWrapped(ctx, string.format("Compare %s > latest %s (focus: %s)%s", res.from, res.to, res.focus, res.text and "" or
+                ": no setting changed and no number moved more than the normal run-to-run variation."))
+            if res.text then -- a short summary for the user (as in the chat); the AI's text only when opened
+                local l = {}
+                for _, s in ipairs(res.set) do l[#l + 1] = "  " .. (s:gsub("%s*{.*$", ""):gsub("(%S+)>(%S+)", "%1 to %2")) end
+                reaper.ImGui_TextWrapped(ctx, "Settings changed: " .. (#l > 0 and ("\n" .. table.concat(l, "\n")) or "none"))
+                reaper.ImGui_TextWrapped(ctx, string.format("Measured: %d lines with numbers that moved (the AI reads them; Copy or the file has the full text).", res.nmeas))
+                if reaper.ImGui_CollapsingHeader(ctx, "Text for the AI") then
+                    local _, ah = reaper.ImGui_GetContentRegionAvail(ctx)
+                    reaper.ImGui_InputTextMultiline(ctx, "##cmp", res.text, -1, math.max(120, ah - 40), reaper.ImGui_InputTextFlags_ReadOnly())
+                end
+            else
+                reaper.ImGui_BeginDisabled(ctx, true)
+            end
+            if reaper.ImGui_Button(ctx, "Copy") then
+                local text = res.new .. "\n\n" .. res.text
+                reaper.ImGui_SetClipboardText(ctx, text)
+                AI.status = "Compare copied: the latest data + the changes (file: " .. (save_prompt_to_txt(text, "JSFX Compare") or "not saved") .. ")."
+            end
+            reaper.ImGui_SameLine(ctx)
+            if reaper.ImGui_Button(ctx, "Send in new chat") and reaper.ShowMessageBox(string.format(
+                "Start a new chat with the latest data and the changes since %s (focus: %s)?\n\nAbout %d tokens (costs about $%.3f now). The current chat stays saved.",
+                res.from, res.focus, res.tokens, AI.cost(get_model_name(model_choice), 0, res.tokens, 0)), "Send in new chat", 1) == 1 then
+                run = AI.cmp_send(model_choice, think, res)
+                if run then AI.go_chat = true end
+            end
+            if not res.text then reaper.ImGui_EndDisabled(ctx) end
+        end
+    end
+    if AI.status ~= "" then reaper.ImGui_TextWrapped(ctx, "Status: " .. AI.status) end
+    return run
+end
+
+local MODEL_ITEMS ="DeepSeek V4 Pro (Flagship Reasoning)\0DeepSeek Flash (Fast / Low-Cost)\0\0"
 
 local function main()
     -- Query live balance immediately upon launching the script
@@ -6332,11 +6628,20 @@ local function main()
             local _ -- throw-away for ImGui's 'changed' return values (keeps them out of the global scope)
             -- task 9a.1: tabs (the Chat tab is everything below; while an action runs it stays shown)
             if reaper.ImGui_BeginTabBar(ctx, "##tabs") then
-                if reaper.ImGui_BeginTabItem(ctx, "Chat") then AI.tab = 1 reaper.ImGui_EndTabItem(ctx) end
+                if reaper.ImGui_BeginTabItem(ctx, "Chat", nil, AI.go_chat and reaper.ImGui_TabItemFlags_SetSelected() or 0) then AI.tab = 1 reaper.ImGui_EndTabItem(ctx) end
+                AI.go_chat = nil
+                if reaper.ImGui_BeginTabItem(ctx, "Snapshots") then -- task 9d
+                    if AI.tab ~= 3 then AI.rows = nil end -- the list is read again each time the tab is opened
+                    AI.tab = 3
+                    reaper.ImGui_EndTabItem(ctx)
+                end
                 if reaper.ImGui_BeginTabItem(ctx, "Options") then AI.tab = 2 reaper.ImGui_EndTabItem(ctx) end
                 reaper.ImGui_EndTabBar(ctx)
             end
-            if AI.tab == 2 and scan_state == 0 then AI.options_ui(ctx) else
+            if AI.tab == 3 and scan_state == 0 then
+                local run = AI.snaps_ui(ctx, focus_idx, model_idx + 1, think)
+                if run then pending, AI.status = run, "⏳ Waiting for DeepSeek (with Think on this can take a few minutes)..." end
+            elseif AI.tab == 2 and scan_state == 0 then AI.options_ui(ctx) else
 
             -- COLLECT (task 4f)
             render_section_header(ctx, "  COLLECT AND MANAGE PROJECT INFORMATION")
@@ -6389,9 +6694,15 @@ local function main()
             end
             reaper.ImGui_PopStyleVar(ctx, 1)
             reaper.ImGui_SameLine(ctx)
+            local ro = c and c.old -- task 9d: an older snapshot is read-only
+            if ro then reaper.ImGui_BeginDisabled(ctx, true) end
             if reaper.ImGui_Button(ctx, "Send Project Info to Agent", 0, bh) then
                 local run = AI.send(model_idx + 1, think, focus_idx)
                 if run then pending, AI.status = run, "⏳ Waiting for DeepSeek (with Think on this can take a few minutes)..." end
+            end
+            if ro then reaper.ImGui_EndDisabled(ctx) end
+            if ro and reaper.ImGui_IsItemHovered(ctx, reaper.ImGui_HoveredFlags_AllowWhenDisabled()) then
+                reaper.ImGui_SetTooltip(ctx, "Older snapshot (read-only): Collect for advice on the current mix.")
             end
             reaper.ImGui_SameLine(ctx)
             if reaper.ImGui_Button(ctx, "Copy Project Info", 0, bh) then -- the whole prompt with the focus line, for the web chat
@@ -6424,6 +6735,7 @@ local function main()
             reaper.ImGui_SameLine(ctx)
             local cb = AI.chg_base()
             local cwhy = not (c and cb and cb.text) and "Send Project Info first. " or ((cb.snap and c.file == cb.snap) and "Collect again after changing the mix. " or nil)
+            if not cwhy and ro and not copy_detail then cwhy = "Older snapshot (read-only): Collect for advice on the current mix. " end -- 9d (Shift+click copy still works)
             if cwhy then reaper.ImGui_BeginDisabled(ctx, true) end
             if reaper.ImGui_Button(ctx, "Send Changes", 0, bh) then
                 local text, info = AI.chg_text()
@@ -6437,7 +6749,7 @@ local function main()
                 end
             end
             if reaper.ImGui_IsItemHovered(ctx, reaper.ImGui_HoveredFlags_AllowWhenDisabled()) then
-                reaper.ImGui_SetTooltip(ctx, (cwhy or "") .. "Sends what changed since the data in this chat: settings, and numbers that moved more than the run-to-run variation. Shift+click: copy it instead.")
+                reaper.ImGui_SetTooltip(ctx, (cwhy and (cwhy:gsub("%s+$", "") .. "\n") or "") .. "Sends what changed since the data in this chat:\nsettings, and numbers that moved more than the run-to-run variation.\nShift+click: copy it instead.")
             end
             if cwhy then reaper.ImGui_EndDisabled(ctx) end
             -- Clear Chat right-aligned on the same row
@@ -6507,7 +6819,7 @@ local function main()
                         render_role_badge(ctx, " " .. msg.event .. " ", AI.EVENT_COL[msg.event] or 0x9E9E9EFF, 0x111111FF, idx)
                         render_markdown_text(ctx, msg, msg.display_content or msg.content, idx)
                         reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_Text(), 0x9E9E9EFF)
-                        reaper.ImGui_TextWrapped(ctx, (msg.time or "") .. " | snapshot " .. (msg.snap or "not saved"))
+                        reaper.ImGui_TextWrapped(ctx, (msg.time or "") .. " | snapshot " .. (msg.snap or "not saved") .. AI.lab(msg.snap)) -- 9d: label
                         reaper.ImGui_PopStyleColor(ctx, 1)
                     elseif msg.role == "user" then
                         -- Light Blue background with dark text
@@ -6533,7 +6845,7 @@ local function main()
                         -- task 9a.6: Collect / project info sent / Track Detail sent, with the snapshot it belongs to (never sent to the AI)
                         render_role_badge(ctx, " " .. msg.content .. " ", AI.EVENT_COL[msg.content] or 0x9E9E9EFF, 0x111111FF, idx)
                         reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_Text(), 0x9E9E9EFF)
-                        reaper.ImGui_TextWrapped(ctx, (msg.time or "") .. " | snapshot " .. (msg.snap or "not saved"))
+                        reaper.ImGui_TextWrapped(ctx, (msg.time or "") .. " | snapshot " .. (msg.snap or "not saved") .. AI.lab(msg.snap)) -- 9d: label
                         reaper.ImGui_PopStyleColor(ctx, 1)
                     end
 

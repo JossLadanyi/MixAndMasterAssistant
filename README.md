@@ -88,6 +88,7 @@ Tip: set the audio device to the project sample rate. The analyzers run at the d
 4. Pick a **Focus** (the combo shows the track count of each group; hovering lists the tracks) and an **AI Model**.
 5. **Send Project Info to Agent**, or **Copy Project Info** and paste it into a web chat.
 6. Ask follow-up questions, or select tracks and use **Send Track Detail...**.
+7. After changing the mix, **Collect** again and use **Send Changes**. The **Snapshots** tab keeps earlier Collects to pin, label, load or compare.
 
 **Limit:** tracks × song length must fit in the analyzer memory (for example 128 tracks for about 30 minutes, or 49 tracks for about 68 minutes, at most 4096 tracks). Collect says so before it changes anything.
 
@@ -100,6 +101,13 @@ Tip: set the audio device to the project sample rate. The analyzers run at the d
 | `apikey.txt` | none | DeepSeek key (first line). |
 
 ## 📝 Changelog
+
+### v6.1
+
+- **Snapshots:** every Collect is saved next to the project (folder set in Options) with its chat, so a REAPER restart loses nothing; the startup option reloads, asks or starts empty.
+- **Changed badge:** shows at a glance whether anything that affects the sound changed since the Collect, and what.
+- **Send Changes:** after a new Collect, sends only what changed (settings and numbers that moved more than the normal run-to-run variation) into the same chat.
+- **Snapshots tab:** pin and label snapshots, load an older one (read-only), compare any one with the latest (copy or send in a new chat), delete by hand.
 
 ### v6.0
 
